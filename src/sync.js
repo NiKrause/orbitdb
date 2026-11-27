@@ -1,10 +1,16 @@
 import PQueue from 'p-queue'
 import { EventEmitter } from 'events'
 import { TimeoutController } from 'timeout-abort-controller'
+import { Uint8ArrayList } from 'uint8arraylist'
 import pathJoin from './utils/path-join.js'
+import cborItemLength from './utils/cbor-item-length.js'
 import { Entry } from './oplog/index.js'
 
 const DefaultTimeout = 30000 // 30 seconds
+
+// A head received through the heads exchange may be this long at most. It is
+// the default limit of a libp2p stream's read buffer and of a bitswap message.
+const MaxHeadLength = 4 * 1024 * 1024 // 4 MiB
 
 /**
  * @module Sync
@@ -153,13 +159,33 @@ const Sync = async ({ ipfs, log, events, onSynced, start, timeout }) => {
     }
   }
 
+  /**
+   * Heads are sent one after another with nothing between them, and a stream
+   * hands its reader whatever it has buffered: one chunk can hold several
+   * heads, and a head larger than the muxer's message size spans several
+   * chunks. Every head is a single dag-cbor block (with replication
+   * encryption, the block that wraps the ciphertext), so the bytes are split
+   * where each CBOR item ends.
+   *
+   * See https://github.com/orbitdb/orbitdb/issues/1261
+   */
   const receiveHeads = async (peerId, stream) => {
+    const bytes = new Uint8ArrayList()
     for await (const value of stream) {
-      const headBytes = value.subarray()
-      if (headBytes && onSynced) {
-        const entry = await Entry.decode(headBytes, log.encryption.replication?.decrypt, log.encryption.data?.decrypt)
-        await onSynced(entry)
+      bytes.append(value)
+      let length = cborItemLength(bytes, MaxHeadLength)
+      while (length !== undefined) {
+        const headBytes = bytes.subarray(0, length)
+        bytes.consume(length)
+        if (onSynced) {
+          const entry = await Entry.decode(headBytes, log.encryption.replication?.decrypt, log.encryption.data?.decrypt)
+          await onSynced(entry)
+        }
+        length = cborItemLength(bytes, MaxHeadLength)
       }
+    }
+    if (bytes.byteLength > 0) {
+      throw new Error(`Heads exchange ended in the middle of a head (${bytes.byteLength} bytes left)`)
     }
     if (started) {
       await onPeerJoined(peerId)
